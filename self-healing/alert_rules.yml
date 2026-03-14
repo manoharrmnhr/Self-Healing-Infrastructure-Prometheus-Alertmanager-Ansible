@@ -1,0 +1,112 @@
+groups:
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  NGINX / HTTP Service Alerts
+# ══════════════════════════════════════════════════════════════════════════════
+- name: nginx_service_alerts
+  rules:
+
+    # ── NGINX process is completely down ─────────────────────────────────────
+    - alert: NginxDown
+      expr: nginx_up == 0
+      for: 30s
+      labels:
+        severity: critical
+        service: nginx
+        team: ops
+        action: restart_nginx
+      annotations:
+        summary: "NGINX is DOWN on {{ $labels.instance }}"
+        description: >
+          The NGINX exporter reports nginx_up=0 for more than 30 seconds.
+          Immediate auto-remediation triggered.
+        runbook: "https://wiki.example.com/runbooks/nginx-down"
+        dashboard: "https://grafana.example.com/d/nginx"
+
+    # ── HTTP probe fails (service not returning 2xx) ──────────────────────────
+    - alert: NginxHttpProbeFailure
+      expr: probe_success{job="blackbox_http"} == 0
+      for: 45s
+      labels:
+        severity: critical
+        service: nginx
+        action: restart_nginx
+      annotations:
+        summary: "HTTP probe FAILED for {{ $labels.instance }}"
+        description: >
+          Blackbox exporter cannot reach {{ $labels.instance }} with a 2xx response
+          for 45+ seconds. Auto-heal triggered.
+
+    # ── NGINX active connections unexpectedly zero ────────────────────────────
+    - alert: NginxNoActiveConnections
+      expr: nginx_connections_active == 0
+      for: 2m
+      labels:
+        severity: warning
+        service: nginx
+        action: restart_nginx
+      annotations:
+        summary: "NGINX has 0 active connections for 2 minutes"
+        description: >
+          NGINX is running but reports zero active connections, which may indicate
+          a misconfiguration or stuck worker. Consider restart.
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Host / System Alerts
+# ══════════════════════════════════════════════════════════════════════════════
+- name: host_system_alerts
+  rules:
+
+    # ── CPU saturation ────────────────────────────────────────────────────────
+    - alert: HighCpuUsage
+      expr: >
+        100 - (avg by(instance) (irate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+      for: 5m
+      labels:
+        severity: critical
+        action: investigate_cpu
+      annotations:
+        summary: "CPU > 90% on {{ $labels.instance }}"
+        description: >
+          CPU utilisation has been above 90% for 5 minutes on {{ $labels.instance }}.
+          Current value: {{ $value | printf "%.1f" }}%.
+
+    # ── Memory pressure ───────────────────────────────────────────────────────
+    - alert: HighMemoryUsage
+      expr: >
+        (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+      for: 5m
+      labels:
+        severity: warning
+        action: investigate_memory
+      annotations:
+        summary: "Memory > 85% on {{ $labels.instance }}"
+        description: >
+          Memory usage is {{ $value | printf "%.1f" }}% on {{ $labels.instance }}.
+
+    # ── Disk almost full ──────────────────────────────────────────────────────
+    - alert: DiskSpaceLow
+      expr: >
+        (1 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} /
+              node_filesystem_size_bytes{fstype!~"tmpfs|overlay"})) * 100 > 80
+      for: 10m
+      labels:
+        severity: warning
+        action: disk_cleanup
+      annotations:
+        summary: "Disk > 80% on {{ $labels.instance }} mount {{ $labels.mountpoint }}"
+        description: >
+          Filesystem {{ $labels.mountpoint }} is {{ $value | printf "%.1f" }}% full.
+
+    # ── Node is unreachable ───────────────────────────────────────────────────
+    - alert: NodeDown
+      expr: up{job="node_exporter"} == 0
+      for: 1m
+      labels:
+        severity: critical
+        action: escalate
+      annotations:
+        summary: "Node exporter unreachable — {{ $labels.instance }}"
+        description: >
+          Cannot scrape node_exporter on {{ $labels.instance }} for more than 1 minute.
+          The host may be down or unreachable.

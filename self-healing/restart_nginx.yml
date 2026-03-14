@@ -1,0 +1,196 @@
+---
+# ════════════════════════════════════════════════════════════════════════════
+#  Playbook: restart_nginx.yml
+#  Triggered by: NginxDown | NginxHttpProbeFailure alerts via Alertmanager
+#  Purpose: Detect root cause, attempt graceful restart, validate recovery
+# ════════════════════════════════════════════════════════════════════════════
+
+- name: "AUTO-HEAL: Restart NGINX and Validate Recovery"
+  hosts: webservers
+  gather_facts: yes
+  serial: 1
+  max_fail_percentage: 0
+
+  vars:
+    alert_name:    "{{ alert_name | default('NginxDown') }}"
+    alert_host:    "{{ alert_host | default(inventory_hostname) }}"
+    alert_time:    "{{ alert_time | default(ansible_date_time.iso8601) }}"
+    nginx_port:    80
+    health_url:    "http://localhost:{{ nginx_port }}/health"
+    max_retries:   5
+    retry_delay:   10
+    log_dir:       "/var/log/self-healing"
+    audit_log:     "{{ log_dir }}/heal_audit.log"
+
+  pre_tasks:
+    - name: Ensure audit log directory exists
+      file:
+        path: "{{ log_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Log heal attempt start
+      lineinfile:
+        path: "{{ audit_log }}"
+        line: >-
+          {{ ansible_date_time.iso8601 }} | START | alert={{ alert_name }}
+          host={{ alert_host }} | playbook=restart_nginx.yml
+        create: yes
+
+  tasks:
+    # ── Step 1: Gather diagnostic information BEFORE acting ──────────────────
+    - name: "DIAGNOSE | Capture pre-restart NGINX status"
+      command: systemctl status nginx
+      register: nginx_pre_status
+      ignore_errors: yes
+      changed_when: false
+
+    - name: "DIAGNOSE | Check NGINX config syntax"
+      command: nginx -t
+      register: nginx_config_test
+      ignore_errors: yes
+      changed_when: false
+
+    - name: "DIAGNOSE | Capture system resource snapshot"
+      shell: |
+        echo "=== DATE ===" && date
+        echo "=== CPU ===" && top -bn1 | head -5
+        echo "=== MEMORY ===" && free -h
+        echo "=== DISK ===" && df -h /
+        echo "=== OPEN FILES ===" && lsof -c nginx 2>/dev/null | wc -l || echo "N/A"
+        echo "=== NGINX PROCESSES ===" && ps aux | grep nginx || echo "none"
+      register: system_snapshot
+      changed_when: false
+
+    - name: "DIAGNOSE | Check recent NGINX error logs"
+      shell: "tail -50 /var/log/nginx/error.log 2>/dev/null || echo 'Log not found'"
+      register: nginx_error_log
+      changed_when: false
+
+    - name: Display diagnostic summary
+      debug:
+        msg:
+          - "Alert: {{ alert_name }}"
+          - "Config test: {{ nginx_config_test.stdout | default('') }}"
+          - "NGINX pre-status rc: {{ nginx_pre_status.rc }}"
+
+    # ── Step 2: Configuration validation gate ────────────────────────────────
+    - name: "GATE | Abort if NGINX config is broken (manual fix required)"
+      fail:
+        msg: >
+          NGINX configuration test FAILED. Auto-restart aborted to prevent
+          a crash loop. Manual intervention required.
+          Error: {{ nginx_config_test.stderr }}
+      when:
+        - nginx_config_test.rc is defined
+        - nginx_config_test.rc != 0
+
+    # ── Step 3: Attempt graceful reload first (zero downtime) ────────────────
+    - name: "HEAL | Attempt graceful NGINX reload (zero-downtime)"
+      systemd:
+        name: nginx
+        state: reloaded
+      register: nginx_reload
+      ignore_errors: yes
+
+    - name: "HEAL | Wait 5s after reload attempt"
+      pause:
+        seconds: 5
+
+    - name: "HEAL | Verify NGINX is healthy after reload"
+      uri:
+        url: "{{ health_url }}"
+        status_code: [200, 301, 302]
+        timeout: 5
+      register: health_check_reload
+      ignore_errors: yes
+
+    # ── Step 4: If reload failed, do a full restart ───────────────────────────
+    - name: "HEAL | Full restart needed (reload insufficient)"
+      when: health_check_reload.status is not defined or health_check_reload.status not in [200, 301, 302]
+      block:
+        - name: Stop NGINX
+          systemd:
+            name: nginx
+            state: stopped
+          ignore_errors: yes
+
+        - name: "Wait 3s to allow port release"
+          pause:
+            seconds: 3
+
+        - name: Start NGINX
+          systemd:
+            name: nginx
+            state: started
+            enabled: yes
+
+        - name: "Wait for NGINX to initialise"
+          wait_for:
+            port: "{{ nginx_port }}"
+            host: 127.0.0.1
+            delay: 2
+            timeout: 30
+            state: started
+
+    # ── Step 5: Verify HTTP health after restart ─────────────────────────────
+    - name: "VALIDATE | Confirm HTTP endpoint is responding"
+      uri:
+        url: "{{ health_url }}"
+        status_code: [200, 301, 302]
+        timeout: 5
+      register: final_health
+      retries: "{{ max_retries }}"
+      delay: "{{ retry_delay }}"
+      until: final_health.status in [200, 301, 302]
+
+    - name: "VALIDATE | Confirm systemd service is active"
+      systemd:
+        name: nginx
+      register: nginx_final_state
+
+    - name: Assert NGINX is running
+      assert:
+        that: nginx_final_state.status.ActiveState == "active"
+        fail_msg: "NGINX failed to start after auto-heal!"
+        success_msg: "NGINX is active and healthy ✓"
+
+    # ── Step 6: Ensure service auto-restarts on future failures ──────────────
+    - name: "HARDEN | Ensure NGINX restart policy is set"
+      copy:
+        dest: /etc/systemd/system/nginx.service.d/restart.conf
+        content: |
+          [Service]
+          Restart=on-failure
+          RestartSec=10s
+          StartLimitInterval=60s
+          StartLimitBurst=3
+        mode: '0644'
+      notify: Reload systemd
+
+  handlers:
+    - name: Reload systemd
+      systemd:
+        daemon_reload: yes
+
+  post_tasks:
+    - name: Log successful heal
+      lineinfile:
+        path: "{{ audit_log }}"
+        line: >-
+          {{ ansible_date_time.iso8601 }} | SUCCESS | alert={{ alert_name }}
+          host={{ alert_host }} | http_status={{ final_health.status }}
+        create: yes
+
+    - name: "REPORT | Print heal summary"
+      debug:
+        msg:
+          - "═══════════════════════════════════════"
+          - "  AUTO-HEAL COMPLETED SUCCESSFULLY"
+          - "═══════════════════════════════════════"
+          - "  Alert   : {{ alert_name }}"
+          - "  Host    : {{ alert_host }}"
+          - "  Time    : {{ alert_time }}"
+          - "  HTTP    : {{ final_health.status }}"
+          - "  Service : {{ nginx_final_state.status.ActiveState }}"
+          - "═══════════════════════════════════════"

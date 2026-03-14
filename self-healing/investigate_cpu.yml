@@ -1,0 +1,66 @@
+---
+# ════════════════════════════════════════════════════════════════════════════
+#  Playbook: investigate_cpu.yml
+#  Triggered by: HighCpuUsage alert
+# ════════════════════════════════════════════════════════════════════════════
+
+- name: "AUTO-HEAL: Investigate and remediate high CPU"
+  hosts: "{{ alert_host | default('all') }}"
+  gather_facts: yes
+
+  vars:
+    cpu_threshold: 90
+    log_dir: "/var/log/self-healing"
+    report_file: "{{ log_dir }}/cpu_{{ ansible_date_time.epoch }}.txt"
+
+  tasks:
+    - name: Ensure log directory
+      file:
+        path: "{{ log_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: "DIAGNOSE | Capture top CPU consumers"
+      shell: |
+        echo "=== Top 20 processes by CPU at $(date) ===" 
+        ps aux --sort=-%cpu | head -22
+        echo ""
+        echo "=== Load average ==="
+        uptime
+        echo ""
+        echo "=== CPU stats (5 snapshots) ==="
+        for i in $(seq 1 5); do
+          vmstat 1 1 | tail -1
+          sleep 1
+        done
+      register: cpu_diag
+      changed_when: false
+
+    - name: Save CPU report
+      copy:
+        content: "{{ cpu_diag.stdout }}"
+        dest: "{{ report_file }}"
+        mode: '0644'
+
+    - name: Display CPU report
+      debug:
+        var: cpu_diag.stdout_lines
+
+    - name: "REMEDIATE | Drop OS page cache to reclaim memory (may reduce CPU I/O wait)"
+      shell: sync && echo 3 > /proc/sys/vm/drop_caches
+      ignore_errors: yes
+
+    - name: "REMEDIATE | Renew nice level for any runaway background processes"
+      shell: |
+        # Re-nice any non-system process using > 80% CPU
+        ps aux --sort=-%cpu | awk 'NR>1 && $3>80 && $1!="root" {print $2}' | \
+          while read pid; do
+            echo "Re-nicing PID $pid"
+            renice +10 $pid 2>/dev/null || true
+          done
+      ignore_errors: yes
+      changed_when: false
+
+    - name: "INFO | CPU alert logged — manual review may be required"
+      debug:
+        msg: "CPU diagnostic saved to {{ report_file }}. Review and act if spike persists."

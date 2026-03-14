@@ -1,0 +1,69 @@
+---
+# ════════════════════════════════════════════════════════════════════════════
+#  Playbook: disk_cleanup.yml
+#  Triggered by: DiskSpaceLow alert
+# ════════════════════════════════════════════════════════════════════════════
+
+- name: "AUTO-HEAL: Disk space cleanup"
+  hosts: "{{ alert_host | default('all') }}"
+  gather_facts: yes
+
+  vars:
+    log_retention_days: 14
+    log_dir: "/var/log/self-healing"
+
+  tasks:
+    - name: "DIAGNOSE | Disk usage before cleanup"
+      command: df -h
+      register: df_before
+      changed_when: false
+
+    - name: Show disk before
+      debug:
+        var: df_before.stdout_lines
+
+    - name: "CLEANUP | Remove old journal logs (older than {{ log_retention_days }} days)"
+      command: journalctl --vacuum-time={{ log_retention_days }}d
+      ignore_errors: yes
+
+    - name: "CLEANUP | Remove stale apt cache"
+      apt:
+        autoclean: yes
+        autoremove: yes
+      ignore_errors: yes
+
+    - name: "CLEANUP | Remove rotated logs older than {{ log_retention_days }} days"
+      find:
+        paths:
+          - /var/log
+          - /var/log/nginx
+        patterns:
+          - "*.gz"
+          - "*.1"
+          - "*.old"
+        age: "{{ log_retention_days }}d"
+        recurse: yes
+      register: old_logs
+
+    - name: Delete old log files
+      file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ old_logs.files }}"
+      when: old_logs.files | length > 0
+
+    - name: "CLEANUP | Remove Docker unused images/containers (if Docker present)"
+      command: docker system prune -f
+      ignore_errors: yes
+
+    - name: "DIAGNOSE | Disk usage after cleanup"
+      command: df -h
+      register: df_after
+      changed_when: false
+
+    - name: Show disk after
+      debug:
+        msg:
+          - "BEFORE: {{ df_before.stdout_lines }}"
+          - "AFTER:  {{ df_after.stdout_lines }}"
+          - "Files removed: {{ old_logs.files | length }}"

@@ -1,0 +1,92 @@
+global:
+  # How long an alert stays "resolved" before it can fire again
+  resolve_timeout: 5m
+  # SMTP (optional — swap in real credentials)
+  smtp_smarthost: 'smtp.gmail.com:587'
+  smtp_from: 'alertmanager@example.com'
+  smtp_auth_username: 'alertmanager@example.com'
+  smtp_auth_password: 'YOUR_SMTP_PASSWORD'
+  smtp_require_tls: true
+
+# ─── Templates ────────────────────────────────────────────────────────────────
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# ─── Routing Tree ─────────────────────────────────────────────────────────────
+route:
+  # Default receiver when no child route matches
+  receiver: 'webhook-healer'
+  group_by: ['alertname', 'service', 'instance']
+  group_wait: 30s        # Wait to batch alerts in the same group
+  group_interval: 5m     # How often to re-send grouped alerts
+  repeat_interval: 1h    # How often to repeat if still firing
+
+  routes:
+    # ── Critical NGINX alerts → auto-heal webhook first ──────────────────────
+    - match:
+        severity: critical
+        service: nginx
+      receiver: 'webhook-healer'
+      group_wait: 10s
+      continue: true     # Also send to ops team after webhook
+
+    # ── All critical alerts → ops email + webhook ─────────────────────────────
+    - match:
+        severity: critical
+      receiver: 'webhook-healer'
+      routes:
+        - match_re:
+            alertname: '.*'
+          receiver: 'ops-email'
+
+    # ── Warning alerts → slack only ───────────────────────────────────────────
+    - match:
+        severity: warning
+      receiver: 'slack-warnings'
+      group_wait: 2m
+
+# ─── Inhibition Rules ─────────────────────────────────────────────────────────
+inhibit_rules:
+  # If NodeDown is firing, silence NGINX alerts for the same instance
+  - source_match:
+      alertname: 'NodeDown'
+    target_match_re:
+      alertname: 'Nginx.*'
+    equal: ['instance']
+
+# ─── Receivers ────────────────────────────────────────────────────────────────
+receivers:
+
+  # Primary: Python webhook that triggers Ansible playbooks
+  - name: 'webhook-healer'
+    webhook_configs:
+      - url: 'http://webhook-server:5001/alert'
+        send_resolved: true
+        http_config:
+          basic_auth:
+            username: 'alertmanager'
+            password: 'changeme123'
+        max_alerts: 10
+
+  # Email notifications for ops team
+  - name: 'ops-email'
+    email_configs:
+      - to: 'ops-team@example.com'
+        send_resolved: true
+        html: '{{ template "email.default.html" . }}'
+        headers:
+          Subject: '[{{ .Status | toUpper }}] {{ .CommonAnnotations.summary }}'
+
+  # Slack warning channel
+  - name: 'slack-warnings'
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK'
+        channel: '#infra-alerts'
+        send_resolved: true
+        icon_emoji: ':warning:'
+        title: '{{ template "slack.default.title" . }}'
+        text: >-
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Details:* {{ .Annotations.description }}
+          {{ end }}
